@@ -370,8 +370,18 @@ def check_session(driver, current_user, current_pass):
         logging.warning(msg)
         send_telegram_message(msg)
         perform_login(driver, current_user, current_pass)
-        return False  # Signals that a re-login occurred and state needs restoration
+        return False
     return True
+
+def find_block_pending_link(row):
+    """Locates the Pending column link in gvBlock regardless of column order or visibility."""
+    links = row.find_elements(By.XPATH, ".//a[contains(@id, 'lnkPending')]")
+    if links:
+        return links[0]
+    pending_cells = row.find_elements(By.XPATH, ".//td[contains(@class, 'col-block-pending')]//a")
+    if pending_cells:
+        return pending_cells[0]
+    return None
 
 # ==========================================
 # AUTH & DYNAMIC LOGIN ENGINE
@@ -396,7 +406,6 @@ def perform_login(driver, login_user, login_pass):
             driver.find_element(By.ID, "ContentPlaceHolder1_txtCode").send_keys(captcha_text)
             driver.find_element(By.ID, "ContentPlaceHolder1_btnLogin").click()
             
-            # Accommodate new portal navigation menus
             WebDriverWait(driver, 15).until(
                 lambda d: len(d.find_elements(By.XPATH, "//a[contains(text(), 'Grievance Action') or contains(@id, 'LoginStatus')]")) > 0
             )
@@ -619,13 +628,15 @@ def run_post_processing(master_data, target_output_dir, timestamp, generated_pdf
 # ==========================================
 def main():
     toggle_webhook(False)
+    driver = None
+    total_expected, total_handled = 0, 0
     
     try:
         logging.info("\n" + "="*80)
-        logging.info("   SAHYOG V4.20 - ROBUST AUTH MONITOR & FIELD-ROW PARSER ACTIVE")
+        logging.info("   SAHYOG V4.21 - DYNAMIC BLOCK PENDING LINK & LOOP-SAFE ENGINE")
         logging.info(f"   Detailed Logs: {log_filename}")
         logging.info("="*80)
-        send_telegram_message("🚀 Sahyog Cloud Engine Starting (Drilldown Group Mode)...")
+        send_telegram_message("🚀 Sahyog Cloud Engine V4.21 Starting (Drilldown Group Mode)...")
 
         extracted_ack_set = set()      
         session_scraped_acks = set()   
@@ -669,6 +680,9 @@ def main():
         driver = webdriver.Chrome(options=chrome_options)
         driver.set_page_load_timeout(45)
 
+        hard_retries = 0
+        MAX_HARD_RETRIES = 3
+
         while True:
             try:
                 main_tab = driver.current_window_handle
@@ -700,11 +714,13 @@ def main():
                         for row in dept_table.find_elements(By.TAG_NAME, "tr")[1:]:
                             cols = row.find_elements(By.TAG_NAME, "td")
                             if len(cols) > 1 and CONFIG["target_department"].lower() in cols[1].text.lower():
-                                safe_click(driver, cols[1].find_element(By.TAG_NAME, "a"))
-                                time.sleep(1) 
-                                wait_for_ajax(driver)
-                                found = True
-                                break
+                                links = cols[1].find_elements(By.TAG_NAME, "a")
+                                if links:
+                                    safe_click(driver, links[0])
+                                    time.sleep(1) 
+                                    wait_for_ajax(driver)
+                                    found = True
+                                    break
                         
                         if found:
                             if wait_for_table(driver, "ContentPlaceHolder1_gvDistrictWise", timeout=5):
@@ -728,14 +744,16 @@ def main():
                         
                         dist_table = driver.find_element(By.ID, "ContentPlaceHolder1_gvDistrictWise")
                         found = False
-                        for row in dist_table.find_elements(By.TAG_NAME, "tr")[1:-1]:
+                        for row in dist_table.find_elements(By.TAG_NAME, "tr")[1:]:
                             cols = row.find_elements(By.TAG_NAME, "td")
                             if len(cols) > 1 and CONFIG["target_district"].lower() in cols[1].text.lower():
-                                safe_click(driver, cols[1].find_element(By.TAG_NAME, "a"))
-                                time.sleep(1) 
-                                wait_for_ajax(driver)
-                                found = True
-                                break
+                                links = cols[1].find_elements(By.TAG_NAME, "a")
+                                if links:
+                                    safe_click(driver, links[0])
+                                    time.sleep(1) 
+                                    wait_for_ajax(driver)
+                                    found = True
+                                    break
                                 
                         if found:
                             if wait_for_table(driver, "ContentPlaceHolder1_gvBlock", timeout=5):
@@ -760,19 +778,32 @@ def main():
 
                     block_loop_crashed = False
 
-                    # Block Loop
+                    # Block Loop (Dynamic Pending Column Targeting)
                     for i in range(1, block_rows_count + 1):
                         driver.switch_to.window(main_tab)
                         
                         try:
-                            row = driver.find_elements(By.XPATH, "//table[@id='ContentPlaceHolder1_gvBlock']//tr")[i]
+                            all_block_rows = driver.find_elements(By.XPATH, "//table[@id='ContentPlaceHolder1_gvBlock']//tr")
+                            if i >= len(all_block_rows):
+                                logging.warning(f"⚠️ Server sent a broken Block List page (Missing row index {i}). Triggering Soft Recovery...")
+                                block_loop_crashed = True
+                                break
+                            row = all_block_rows[i]
                             cols = row.find_elements(By.TAG_NAME, "td")
+                            if len(cols) < 2:
+                                continue
                             block_name = cols[1].text.strip()
-                            pending_count = int(cols[3].text.strip()) if cols[3].text.strip().isdigit() else 0
-                        except IndexError:
-                            logging.warning(f"⚠️ Server sent a broken Block List page (Missing row index {i}). Triggering Soft Recovery...")
-                            block_loop_crashed = True
-                            break
+                            if not block_name or block_name.upper() in ("TOTAL", "GRAND TOTAL"):
+                                continue
+
+                            pending_link = find_block_pending_link(row)
+                            if pending_link is None:
+                                logging.warning(f"⚠️ Pending link not found for block '{block_name}'. Triggering Soft Recovery...")
+                                block_loop_crashed = True
+                                break
+
+                            pending_text = (pending_link.text or "").replace(",", "").strip()
+                            pending_count = int(pending_text) if pending_text.isdigit() else 0
                         except Exception as e:
                             logging.warning(f"⚠️ Unexpected error parsing Block List row {i}: {e}. Triggering Soft Recovery...")
                             block_loop_crashed = True
@@ -791,9 +822,14 @@ def main():
                         logging.info(block_start_msg)
                         send_telegram_message(block_start_msg)
                         
-                        safe_click(driver, cols[3].find_element(By.TAG_NAME, "a"))
-                        time.sleep(1) 
-                        wait_for_ajax(driver)
+                        try:
+                            safe_click(driver, pending_link)
+                            time.sleep(1) 
+                            wait_for_ajax(driver)
+                        except Exception as click_e:
+                            logging.warning(f"⚠️ Failed to click Pending link for {block_name}: {click_e}. Triggering Soft Recovery...")
+                            block_loop_crashed = True
+                            break
                         
                         handled_this_block = 0
                         pagination_active = True
@@ -806,16 +842,16 @@ def main():
                             headers = driver.find_elements(By.XPATH, "//table[@id='ContentPlaceHolder1_gvDetails']//th")
                             header_map = {h.text.strip(): idx for idx, h in enumerate(headers)}
                             idx_pending = header_map.get("Pending Duration (Level 1)", -1)
+                            idx_del_dur = header_map.get("Delegation Duration (Days)", -1)
                             idx_sno = header_map.get("Sl No", -1)
                             
                             detail_rows = driver.find_elements(By.XPATH, "//table[@id='ContentPlaceHolder1_gvDetails']//tr[position()>1 and not(contains(@class, 'pagination-ys'))]")
                             detail_rows_count = len(detail_rows)
                             
                             for row_idx in range(detail_rows_count):
-                                ack_no = f"ROW_{row_idx + 1}"  # Safe fallback to prevent UnboundLocalError
+                                ack_no = f"ROW_{row_idx + 1}"
                                 driver.switch_to.window(main_tab)
                                 
-                                # Robust session verification
                                 if not check_session(driver, SAHYOG_USER, SAHYOG_PASS):
                                     logging.warning("⚠️ Session expired and re-login executed. Triggering Soft Recovery...")
                                     block_loop_crashed = True
@@ -823,7 +859,6 @@ def main():
                                     
                                 verify_page_state(driver)
                                 try:
-                                    # Bounds check dynamically fetched rows
                                     current_rows = driver.find_elements(By.XPATH, "//table[@id='ContentPlaceHolder1_gvDetails']//tr[position()>1 and not(contains(@class, 'pagination-ys'))]")
                                     if row_idx >= len(current_rows):
                                         logging.warning(f"Row index {row_idx} no longer present in grid ({len(current_rows)} available). Breaking page loop.")
@@ -834,12 +869,12 @@ def main():
                                     if len(d_cols) < 5: 
                                         continue
                                     
-                                    ref_links = d_row.find_elements(By.XPATH, ".//a[contains(text(), 'REF')]")
+                                    ref_links = d_row.find_elements(By.XPATH, ".//a[contains(@href, 'ViewApplicatonStatusByRefNo') or contains(., 'REF')]")
                                     if not ref_links: 
                                         continue
                                         
                                     ref_link = ref_links[0]
-                                    ack_no = ref_link.text.strip()
+                                    ack_no = (ref_link.text or "").strip() or driver.execute_script("return arguments[0].textContent;", ref_link).strip()
                                     ack_url = ref_link.get_attribute("href")
                                     
                                     if ack_no in session_scraped_acks:
@@ -848,6 +883,7 @@ def main():
                                     
                                     outer_sno = d_cols[idx_sno].text.strip() if idx_sno != -1 and len(d_cols) > idx_sno else str(handled_this_block + 1)
                                     pending_duration = d_cols[idx_pending].text.strip() if idx_pending != -1 and len(d_cols) > idx_pending else "0"
+                                    delegation_duration = d_cols[idx_del_dur].text.strip() if idx_del_dur != -1 and len(d_cols) > idx_del_dur else "0"
 
                                     driver.execute_script(f"window.open('{ack_url}', '_blank');")
                                     WebDriverWait(driver, 10).until(lambda d: len(d.window_handles) >= 3)
@@ -963,20 +999,30 @@ def main():
                                         if (histRow) {
                                             var htds = histRow.querySelectorAll(':scope > td');
                                             if (htds.length >= 7) {
-                                                var hOffMap = mapFieldRows(htds[3]) || mapFieldRows(htds[2]);
+                                                var hOffMap = mapFieldRows(htds[3]);
                                                 var hOffArr = [];
                                                 if (hOffMap['designation']) hOffArr.push(hOffMap['designation']);
                                                 if (hOffMap['userid']) hOffArr.push(hOffMap['userid']);
-                                                data.history.officer = hOffArr.length > 0 ? hOffArr.join(' - ') : htds[3].innerText.trim().replace(/\\n/g, ' ');
+                                                if (hOffArr.length === 0) {
+                                                    var curMap = mapFieldRows(htds[2]);
+                                                    if (curMap['designation']) hOffArr.push(curMap['designation']);
+                                                    if (curMap['officerlevel']) hOffArr.push(curMap['officerlevel']);
+                                                }
+                                                data.history.officer = hOffArr.length > 0 ? hOffArr.join(' - ') : 'N/A';
 
                                                 var hStat = htds[4].querySelector('.status-badge');
                                                 data.history.status = hStat ? hStat.innerText.trim() : htds[4].innerText.trim();
 
-                                                var hDate = htds[1].querySelector('.field-value') || htds[5].querySelector('.field-value');
-                                                data.history.date = hDate ? hDate.innerText.trim() : htds[5].innerText.trim();
+                                                var hDate = htds[5].querySelector('.field-value');
+                                                var hDateTxt = hDate ? hDate.innerText.trim() : '';
+                                                if (!hDateTxt) {
+                                                    var hInitDate = htds[1].querySelector('.field-value');
+                                                    hDateTxt = hInitDate ? hInitDate.innerText.trim() : '';
+                                                }
+                                                data.history.date = hDateTxt || 'N/A';
 
                                                 var hRem = htds[6].querySelector('.remarks-box');
-                                                data.history.remarks = hRem ? hRem.innerText.trim() : htds[6].innerText.trim();
+                                                data.history.remarks = (hRem ? hRem.innerText.trim() : htds[6].innerText.trim()) || 'N/A';
                                             }
                                         }
 
@@ -999,7 +1045,7 @@ def main():
                                     app_block = addr_map.get("block", "N/A")
                                     app_thana = addr_map.get("thana", "N/A")
                                     app_panch = addr_map.get("panchayat", "N/A")
-                                    app_pin = addr_map.get("pincode", addr_map.get("pincode", "N/A"))
+                                    app_pin = addr_map.get("pincode", "N/A")
 
                                     app_type = appl_map.get("type", appl_map.get("applicationtype", "N/A"))
                                     reg_date = appl_map.get("date", "N/A")
@@ -1027,7 +1073,7 @@ def main():
                                         "Grievance Block": griev_block, "Grievance Panchayat": griev_panch, "Grievance Police Station": griev_thana, 
                                         "Grievance Type": griev_type, "Designation": del_info.get("desig", "N/A"), "Designation Level": del_info.get("level", "N/A"), 
                                         "Delegated Status": "Yes" if del_info.get("officer") != "N/A" else "No", 
-                                        "Pending Duration (Level 1)": pending_duration, "Delegation Duration (Days)": "0", 
+                                        "Pending Duration (Level 1)": pending_duration, "Delegation Duration (Days)": delegation_duration, 
                                         "Grievance Description": desc, "Delegated To Officer": del_info.get("officer", "N/A"), 
                                         "Delegated Action Status": del_info.get("status", "N/A"), "Delegated Action Date": del_info.get("date", "N/A"), 
                                         "Delegated Remarks": del_info.get("remarks", "N/A"), "History Officer Details": hist_info.get("officer", "N/A"), 
@@ -1133,7 +1179,7 @@ def main():
                                 pagination_active = False
 
                         if block_loop_crashed:
-                            continue 
+                            break 
                             
                         block_status[block_name]['handled'] = handled_this_block
                         if handled_this_block >= pending_count:
@@ -1142,18 +1188,20 @@ def main():
                             logging.info(block_end_msg)
                             send_telegram_message(block_end_msg)
                         else:
-                            logging.warning(f" ⚠️ Block {block_name} incomplete. Scheduled for Soft Recovery.")
+                            logging.warning(f" ⚠️ Block {block_name} incomplete ({handled_this_block}/{pending_count}). Scheduled for Soft Recovery.")
 
-                        safe_click(driver, driver.find_element(By.ID, "ContentPlaceHolder1_btnClose"))
-                        time.sleep(1) 
-                        wait_for_ajax(driver)
-                        if not wait_for_table(driver, "ContentPlaceHolder1_gvBlock", timeout=15):
-                            logging.warning("⚠️ Failed to load Block List after backtracking. Triggering Soft Recovery...")
+                        try:
+                            safe_click(driver, driver.find_element(By.ID, "ContentPlaceHolder1_btnClose"))
+                            time.sleep(1) 
+                            wait_for_ajax(driver)
+                            if not wait_for_table(driver, "ContentPlaceHolder1_gvBlock", timeout=15):
+                                logging.warning("⚠️ Failed to load Block List after backtracking. Triggering Soft Recovery...")
+                                block_loop_crashed = True
+                                break
+                        except Exception as back_e:
+                            logging.warning(f"⚠️ Back button failed after {block_name}: {back_e}. Triggering Soft Recovery...")
                             block_loop_crashed = True
                             break
-
-                    if block_loop_crashed:
-                        pass
 
                     # --- SOFT LOOP AUDIT & PROTECTION LOCK ---
                     all_success = True
@@ -1171,7 +1219,7 @@ def main():
                     logging.info("="*80)
                     logging.info("\n" + audit_str)
                     
-                    if all_success:
+                    if all_success and not block_loop_crashed:
                         success_msg = f"✅ 100% INTEGRITY REACHED ({total_handled}/{total_expected}). BREAKING SOFT LOOP."
                         logging.info(success_msg)
                         send_telegram_message(success_msg)
@@ -1181,19 +1229,25 @@ def main():
                         missing = total_expected - total_handled
                         
                         if recovery_attempts >= MAX_RECOVERY_ATTEMPTS:
-                            fail_msg = f"🚨 INFINITE LOOP TRIGGERED: Recovery failed {MAX_RECOVERY_ATTEMPTS} times due to portal lag. Force breaking to protect server. Handing over saved partial dataset ({total_handled}/{total_expected})."
+                            fail_msg = f"🚨 MAX SOFT RECOVERIES REACHED ({MAX_RECOVERY_ATTEMPTS}). Stopping loop and delivering saved dataset ({total_handled}/{total_expected})."
                             logging.critical(fail_msg)
                             send_telegram_message(fail_msg)
                             break
                             
-                        fail_msg = f"⚠️ AUDIT FAILED (Attempt {recovery_attempts}/{MAX_RECOVERY_ATTEMPTS}): Expected {total_expected}, but only handled {total_handled}. Missing {missing}.\n🔄 Executing SMART SOFT-RECOVERY..."
+                        fail_msg = f"⚠️ AUDIT INCOMPLETE (Attempt {recovery_attempts}/{MAX_RECOVERY_ATTEMPTS}): Expected {total_expected}, handled {total_handled} (Missing {missing}).\n🔄 Executing SMART SOFT-RECOVERY..."
                         logging.warning(fail_msg)
                         send_telegram_message(fail_msg)
                         time.sleep(3)
                         continue 
                 
             except (InvalidSessionIdException, WebDriverException) as fatal_e:
-                logging.critical(f" [FATAL FAIL] Browser Connection Lost. Hard Recovery Restarting... Error: {fatal_e}")
+                hard_retries += 1
+                err_short = str(fatal_e).splitlines()[0] if str(fatal_e) else repr(fatal_e)
+                logging.critical(f" [FATAL FAIL {hard_retries}/{MAX_HARD_RETRIES}] WebDriver Error: {fatal_e}")
+                if hard_retries >= MAX_HARD_RETRIES:
+                    send_telegram_message(f"🛑 Stopping after {MAX_HARD_RETRIES} browser errors to avoid Captcha loop:\n{err_short}")
+                    break
+                send_telegram_message(f"⚠️ Browser error ({hard_retries}/{MAX_HARD_RETRIES}): {err_short}\nRestarting session...")
                 time.sleep(5)
                 continue
                 
@@ -1231,7 +1285,8 @@ def main():
         except: pass
 
     finally:
-        try: driver.quit()
+        try:
+            if driver: driver.quit()
         except: pass
         toggle_webhook(True)
 
